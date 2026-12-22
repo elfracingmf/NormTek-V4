@@ -57,3 +57,10 @@ jobs:
         run: |
           make -j4 TOOLCHAIN=$HOME/llvm/bin BUILD=build/fw-dbg ENABLE_DEBUGGING=1
           make -j4 nrfb TOOLCHAIN=$HOME/llvm/bin BUILD=build/fw-nrfb-dbg ENABLE_DEBUGGING=1
+
+      - name: Upload NRFB firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: NormTek-V4-NRFB
+          path: build/fw-nrfb/
+          if-no-files-found: error
