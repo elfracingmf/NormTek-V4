@@ -4,6 +4,19 @@ What is written but nobody has tried on a radio yet, as of 2026-11-30. Tick a bo
 
 Transmit tests: into a dummy load or on a band you may use, lowest power.
 
+## NormTek V4 startup voice (experimental)
+
+See [NORMTEK-VOICE.md](docs/NORMTEK-VOICE.md). Complete the full target
+build and backup/recovery checks before testing on the matching radio.
+
+- [ ] About displays NORMTEK V4, with the actual build and NRFB V0.05 stock base.
+- [ ] With BEEP on, VOX off, idle squelch and cable/BT disconnected, the approved startup announcement plays once through the speaker with its short pause.
+- [ ] The existing power-on picture, settings and installed apps still work after a restart.
+- [ ] A button, received call, PTT, app open, power-off or cable session interrupts speech without changing that operation.
+- [ ] Startup is silent with BEEP off, VOX on, FM/digital audio in use, a home app selected, or safe start.
+- [ ] The first system-only update succeeds with the correct stock base, layout and API, then the 34 previously installed apps are enumerated and opened.
+- [ ] No voice prompt is heard by another receiver during a legal PTT test into a dummy load.
+
 ## Optional 16-character names
 
 See [CHANNEL-NAMES.md](docs/CHANNEL-NAMES.md) for storage and compatibility details.

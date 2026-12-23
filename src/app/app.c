@@ -89,6 +89,13 @@
 #include "ui/status.h"
 #if APP_FM_ENABLE
 #include "platform/jl_sdk/fmrx.h"
+#include "app/normvoice.h"
+#endif
+
+#if APP_FM_ENABLE && NORMVOICE_BANK_READY
+#define NORMVOICE_ENABLE 1
+#else
+#define NORMVOICE_ENABLE 0
 #endif
 #if APP_FMTX_ENABLE
 #include "platform/jl_sdk/fmtx.h"
@@ -103,6 +110,31 @@
 typedef enum { SCREEN_MAIN, SCREEN_MENU, SCREEN_ABOUT, SCREEN_APP, SCREEN_HELP } Screen_t;
 
 static Screen_t s_screen;
+#if NORMVOICE_ENABLE
+/* RAM2 is not cleared by the loader. Reset this in APP_Init. */
+static bool s_voice_boot __attribute__((section(".ram2.normvoice_boot")));
+
+static void normvoice_interrupt(void)
+{
+	s_voice_boot = false;
+	if (NORMVOICE_Busy())
+		NORMVOICE_Cancel();
+}
+
+/* Real alarms and local radio tones always take priority over speech. */
+static bool normvoice_beep(uint16_t hz, uint16_t ms)
+{
+	if (NORMVOICE_Busy())
+		NORMVOICE_Cancel();
+	return FMRX_Beep(hz, ms);
+}
+
+static bool normvoice_tone(uint16_t hz1, uint16_t hz2, uint16_t ms)
+{
+	normvoice_interrupt();
+	return FMRX_Tone2(hz1, hz2, ms);
+}
+#endif
 static bool     s_redraw = true;         /* whole screen */
 
 /* Something shown changed. The main screen draws only what differs from what it shows (UI_MainDraw), so it needs no
@@ -2877,7 +2909,7 @@ static void draw_about(void)
 {
 	ST7735S_FillRect(0, 0, 128, 128, COLOR_BG);
 	UI_TitleBar("ABOUT", 0);
-	UI_PrintString(FW_NAME, 22, 20, COLOR_ACCENT, COLOR_BG, 1);
+	UI_PrintString(FW_NAME, 34, 20, COLOR_ACCENT, COLOR_BG, 1);
 	UI_PrintString("VERSION", 4, 38, COLOR_DIM, COLOR_BG, 1);
 	UI_PrintString(VERSION_Show(), 58, 38, COLOR_TEXT, COLOR_BG, 1);
 	UI_PrintString("BUILD", 4, 52, COLOR_DIM, COLOR_BG, 1);
@@ -3387,6 +3419,9 @@ static bool home_open(void)
 static void app_open(const AppDef_t *a)
 {
 	ModRow_t r;
+#if NORMVOICE_ENABLE
+	normvoice_interrupt();           /* release the DAC before the app can claim it */
+#endif
 
 	mode_stop();                         /* its RAM is the apps' */
 	AUDIO_Release();                     /* the wire is the app's, if it wants it */
@@ -4649,7 +4684,12 @@ void APP_Init(void)
 	RF_Init();                  /* .ram2 is not cleared: no stale session at power-on */
 	APPDATA_Init();             /* nor a stale record owner (app/appdata.c) */
 	SERIALGUARD_Reset();        /* no cable session at power-on (app/serialguard.c) */
-#if APP_FM_ENABLE
+#if NORMVOICE_ENABLE
+	NORMVOICE_Init();
+	s_voice_boot = false;
+	gRadioToneHook = normvoice_tone;
+	gRadioBeepHook = normvoice_beep;
+#elif APP_FM_ENABLE
 	gRadioToneHook = FMRX_Tone2; /* sent tones heard locally on the DAC too (issue 96: the BK4819's monitor gave a pop) */
 	gRadioBeepHook = FMRX_Beep;  /* key beeps on the MCU's DAC, as stock; not the BK4819 (it blipped on the air) */
 #endif
@@ -4735,6 +4775,12 @@ void APP_Init(void)
 	gMonBt = s_bt_on && !CRASH_Safe();   /* bg_tick starts it */
 #endif
 	go(SCREEN_MAIN);
+#if NORMVOICE_ENABLE
+	/* Start later, in the main loop, after the PTT contacts are armed.
+	 * No additional boot delay and no change to the power-on picture. */
+	s_voice_boot = !hidden_menu && !s_home_skip && !CRASH_Safe()
+	               && gStock.raw[SET_BEEP] && !HOME_Get();
+#endif
 	if (hidden_menu) {
 		s_menu_hidden = true;
 		s_menu_sec = SEC_SYSTEM;             /* SYSTEM, at the first hidden item */
@@ -5070,6 +5116,9 @@ static bool sleep_rx_free(void);         /* below */
 
 static void sleep_enter(void)
 {
+#if NORMVOICE_ENABLE
+	normvoice_interrupt();
+#endif
 	s_asleep = true;
 	s_by_signal = false;
 	if (s_screen == SCREEN_APP && s_app && RADIO_Probing() && sleep_rx_free()) {
@@ -5690,12 +5739,49 @@ static void app_result(AppsResult_t r)
 	}
 }
 
+#if NORMVOICE_ENABLE
+/* Voice is a local, interruptible UI sound. Do not take the DAC from a
+ * receiver, a digital mode, an app, a cable/BT session, or a call.
+ * Builds without the monitor use a blocking cable poll, so skip speech
+ * in that configuration rather than delay a programming session. */
+static bool normvoice_allowed(bool raw_ptt)
+{
+#if PROGRAM_ENABLE && !MON_ENABLE
+	(void)raw_ptt;
+	return false;
+#else
+	return !raw_ptt && s_ptt_armed && !s_ptt_down && !s_off_ticks
+	       && !s_asleep && !s_duty_on && !s_tail_ms && !s_eot && !s_tx_swapped
+	       && !CRASH_Safe() && !s_home_skip && !s_menu_hidden
+	       && (s_screen == SCREEN_MAIN || s_screen == SCREEN_MENU)
+	       && !s_app && !s_bg && !s_bg_again && !s_mode_run && !gAppMode
+	       && !s_mode[s_active] && !gVfo.wfm && gVfo.squelch
+	       && !s_peek_held && !SCAN_Active() && !s_tscan && !BCAST_On()
+	       && !RADIO_Probing() && !RADIO_OverlayOn() && !RADIO_RxAsleep()
+	       && !RADIO_MonitorOn() && RADIO_State() == RADIO_RX && !RADIO_Carrier()
+	       && !RF_SessionActive() && !AUDIO_On() && !WIRE_On()
+	       && !UPD_WantsScreen() && !UPD_Busy() && !REMSET_Busy()
+	       && !PROGRAM_Busy() && !BT_IsConnected()
+	       && !(s_cable_used && gAppsUptimeMs - s_cable_ms < 5000u)
+	       && !SERIALGUARD_Blocked(SYSTEM_Ms())
+	       && gStock.raw[SET_BEEP] && gStock.raw[0x3A] != 1u;
+#endif
+}
+#endif
+
 void APP_Tick(void)
 {
 	KEY_Code_t k;
 	bool ptt;
 
 	SYSTEM_WatchdogClear();
+#if NORMVOICE_ENABLE
+	/* Sample the physical PTT before servicing other audio owners. The
+	 * existing PTT debounce below is unchanged. */
+	if (NORMVOICE_Busy() &&
+	    !normvoice_allowed(KEYBOARD_IsPttPressed() || KEYBOARD_IsPtt2Pressed()))
+		NORMVOICE_Cancel();
+#endif
 	if (RF_SessionActive())
 		gSystemRest = false;              /* the real-time session keeps the 2 ms loop; never rest */
 	if (UPD_WantsScreen() && RADIO_State() != RADIO_TX) {   /* the PC has an update: ask (app/updater.h) */
@@ -5733,6 +5819,9 @@ void APP_Tick(void)
 			uint8_t mb[32];
 			int mn = UART_Receive(mb, sizeof mb, 0);
 			if (mn > 0) {
+#if NORMVOICE_ENABLE
+				normvoice_interrupt();      /* before a monitor/CHIRP command can take the link */
+#endif
 				s_cable_ms = gAppsUptimeMs;
 				s_cable_used = true;
 			}
@@ -5744,6 +5833,9 @@ void APP_Tick(void)
 			p = UPD_Busy() || REMSET_Busy() ? PROGRAM_IDLE : PROGRAM_PollBytes(mb, mn);
 		}
 		if (UPD_Busy() || REMSET_Busy() || p != PROGRAM_IDLE) {
+#if NORMVOICE_ENABLE
+			normvoice_interrupt();
+#endif
 			SERIAL_LinkTaken();          /* an update, a picture or a session (Bluetooth too) has the link (app/serial.c) */
 			IO_LinkTaken();              /* and the app's pin, stream and fast clock go with it (app/io.c) */
 			RF_LinkTaken();              /* and the radio (app/rf.c) */
@@ -5769,6 +5861,9 @@ void APP_Tick(void)
 
 	/* power switch: PB11 high = off (stock sub_01E4C978); act after 0.2 s */
 	if (POWER_SWITCH_OFF()) {             /* the FM transmitter drives PB11: read it as an input for a moment */
+#if NORMVOICE_ENABLE
+		normvoice_interrupt();
+#endif
 		if ((s_off_ticks = (uint16_t)(s_off_ticks + APP_TICK_MS)) >= 200u) {
 			RADIO_EndTx();
 			if (s_app) {                 /* its leave puts back what it changed (the APRS app's VFO) */
@@ -5812,6 +5907,10 @@ void APP_Tick(void)
 	 * start-up, so PTT-B (PA12) reads low for a while as the board powers up. A PTT held at power-on is ignored
 	 * until it is let go. */
 	bool raw_a = KEYBOARD_IsPttPressed(), raw_b = KEYBOARD_IsPtt2Pressed();
+#if NORMVOICE_ENABLE
+	if ((raw_a || raw_b) && (s_ptt_armed || NORMVOICE_Busy()))
+		normvoice_interrupt();           /* before any PTT transmission */
+#endif
 #if INPUT_ENABLE
 	/* A paddle app debounces for itself. The 40/150 ms voice filter can miss taps and hide release gaps. */
 	bool paddle = PTT_PADDLE;
@@ -5950,6 +6049,10 @@ void APP_Tick(void)
 	AUDIO_Tick(!s_app && !gAppMode);     /* the wire's sound to the phone on the main screen (app/audiolink.h) */
 	gAppsUptimeMs += APP_TICK_MS;
 	CRASH_Tick(gAppsUptimeMs);
+#if NORMVOICE_ENABLE
+	if (NORMVOICE_Busy() && !normvoice_allowed(raw_a || raw_b))
+		NORMVOICE_Cancel();              /* a call/radio state change wins over speech */
+#endif
 #if APP_FM_ENABLE
 	FMRX_BeepTick(APP_TICK_MS);          /* keeps the beep's samples coming; the DAC off after 3 s quiet */
 #endif
@@ -6079,6 +6182,11 @@ void APP_Tick(void)
 	}
 
 	k = key_event();
+#if NORMVOICE_ENABLE
+	NormVoicePrompt_t voice_key = NV_NONE;
+	if (k != KEY_INVALID)
+		normvoice_interrupt();            /* no stale announcement when a key acts */
+#endif
 #if INPUT_ENABLE
 	INPUT_Tick(gAppsUptimeMs, s_key_held, app_ptt, raw_ptt | s_ptt_filtered);
 	/* a key an app claimed is that app's: it is read through the feature's down() and edges() and goes no further here
@@ -6126,6 +6234,10 @@ void APP_Tick(void)
 	 * works. Auto lock (setting 0x10): locks after KEY_AUTOLOCK_MS on the main screen with no key (our timing). */
 	if (k == KEY_ACT_LOCK) {
 		APP_KeyLock(!gStock.raw[SET_KEY_LOCK]);
+#if NORMVOICE_ENABLE
+		if (normvoice_allowed(raw_a || raw_b))
+			voice_key = gStock.raw[SET_KEY_LOCK] ? NV_LOCKED : NV_UNLOCKED;
+#endif
 		k = KEY_INVALID;
 	} else if (k != KEY_INVALID && gStock.raw[SET_KEY_LOCK] && !(k == KEY_ACT_LAMP && s_key_act[K_LAMP] == KA_LAMP)
 	           && k != KEY_LONG(KEY_ACT_LAMP)
@@ -6185,6 +6297,10 @@ void APP_Tick(void)
 		IO_Lamp(!IO_LampIsOn());
 	}
 	if (k != KEY_INVALID && (k != KEY_EQUALS || s_screen == SCREEN_APP) && !ptt && !s_tx_swapped) {
+#if NORMVOICE_ENABLE
+		if (normvoice_allowed(raw_a || raw_b))
+			voice_key = NORMVOICE_Key(k);
+#endif
 		/* = is eq_tick's on the main screen; an app gets it as a key */
 		if (gStock.raw[SET_BEEP])
 			RADIO_Beep(1000, 40);
@@ -6261,6 +6377,12 @@ void APP_Tick(void)
 
 	eq_tick(ptt);
 
+#if NORMVOICE_ENABLE
+	/* Cancel before the next loop's audio handoffs. Missing prompt clips
+	 * are a no-op, so the existing key tone remains available. */
+	if (NORMVOICE_Busy() && !normvoice_allowed(raw_a || raw_b))
+		NORMVOICE_Cancel();
+#endif
 	{
 		bool saving = false;
 #if SETTINGS_ENABLE_SAVE
@@ -6275,6 +6397,20 @@ void APP_Tick(void)
 		IO_LedRx(s_news_ms % 200u >= 100u || RADIO_State() == RADIO_RX_OPEN);
 	}
 	home_tick(ptt);
+#if NORMVOICE_ENABLE
+	bool voice_ok = (s_voice_boot || voice_key != NV_NONE || NORMVOICE_Busy())
+	                && normvoice_allowed(raw_a || raw_b);
+	if (s_voice_boot && gAppsUptimeMs >= 5000u)
+		s_voice_boot = false;
+	if (voice_ok && voice_key != NV_NONE)
+		NORMVOICE_Request(voice_key);
+	else if (voice_ok && s_voice_boot && s_key_held == KEY_INVALID) {
+		s_voice_boot = false;
+		NORMVOICE_Request(NV_STARTUP);
+	}
+	if (NORMVOICE_Busy())
+		NORMVOICE_Tick(voice_ok, APP_TICK_MS);
+#endif
 	status_fill();
 	if (s_redraw)
 		UI_StatusHide();                   /* the screen draws its bar again, or has none */

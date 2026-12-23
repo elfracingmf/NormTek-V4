@@ -260,6 +260,7 @@ flashimg: ufw
 
 # Host syntax check with any GCC/Clang (no pi32v2 toolchain needed).
 check:
+	$(PYTHON) tests/normvoice_host.py
 	$(PYTHON) tests/display_host.py
 	$(PYTHON) tests/display_host.py --names16
 	$(PYTHON) tools/mkfont9x12.py --check

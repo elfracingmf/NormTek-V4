@@ -1141,3 +1141,13 @@ tone allowance. No new RF register setting or hardware timing fact is inferred. 
 ### NAME + FREQ display
 
 The standard build includes 9x12 channel-name and 6x6 detail fonts. Twelve-character names fit on one line in NAME mode, including RX-only channels. NAME + FREQ uses the same name font above a smaller frequency row. Both optional font slots remain available. The logical fourth choice is stored in MODE_REC bytes 29–31 (0xA91D–0xA91F): A/B flag bits, their complement, and marker D. SET_DISP_A/B remain 0/1/2, with NAME as the NAME + FREQ fallback. Old PR value 3 migrates before the stock log is saved. CHIRP sees NAME and leaves the private record intact; selecting FREQ or NUMBER clears the corresponding override on reload. No new flash allocation. See [NAME-FREQUENCY](NAME-FREQUENCY.md).
+
+
+## NormTek V4 startup voice (experimental)
+
+The existing MCU DAC API in `src/platform/jl_sdk/fmrx.h` accepts 8 kHz,
+signed 16-bit mono samples in a 512-sample queue. A system-level prompt
+decoder uses it without reading, writing or repurposing the stock voice
+resources. Prompt data is read-only system image data. The decoder state
+is explicitly initialized in RAM2. See [NORMTEK-VOICE.md](NORMTEK-VOICE.md)
+for the source and host tests; hardware playback and target fit are unverified.
